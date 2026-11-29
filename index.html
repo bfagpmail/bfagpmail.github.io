@@ -1,0 +1,200 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>BFAGP Mail</title>
+<style>
+*{box-sizing:border-box}body{margin:0;font:15px system-ui,sans-serif;background:#f4f2ee;color:#222}
+header{background:#1f4d45;color:#fff;padding:12px 18px;display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px}
+.wrap{display:flex;gap:18px;max-width:1000px;margin:18px auto;padding:0 12px;flex-wrap:wrap}
+nav{width:170px;display:flex;flex-direction:column;gap:6px}
+main{flex:1;min-width:280px;background:#fff;border-radius:12px;padding:18px;box-shadow:0 1px 4px #0002}
+input,textarea{display:block;width:100%;padding:10px;margin:5px 0 12px;border:1px solid #bbb;border-radius:8px;font:inherit}
+button{background:#1f4d45;color:#fff;border:0;border-radius:8px;padding:9px 16px;cursor:pointer;font:inherit;margin:0 6px 6px 0}
+button.new{background:#d9622b;font-weight:600}button.danger{background:#a62b2b}
+.row{display:flex;gap:10px;padding:11px 4px;border-bottom:1px solid #eee;cursor:pointer;flex-wrap:wrap}
+.row span:nth-child(2){flex:1}.unread{font-weight:700}
+#login{max-width:360px;margin:10vh auto}#note{margin:12px auto;max-width:600px;background:#fff3cd;padding:10px;border-radius:8px}
+.body{white-space:pre-wrap;overflow-wrap:anywhere}.user{border-bottom:1px solid #eee;padding:10px 0}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<p id="note" role="status" hidden></p>
+<main id="login" hidden>
+  <h2>BFAGP Mail</h2>
+  <form id="loginForm">
+    <label>Email<input name="address" placeholder="1234name@bfagp" required></label>
+    <label>Password<input name="password" type="password" required></label>
+    <button>Log in</button>
+  </form>
+</main>
+<div id="app" hidden>
+  <header><b>BFAGP Mail</b><span id="who"></span></header>
+  <div class="wrap">
+    <nav>
+      <button class="new" id="newBtn">+ New email</button>
+      <button id="inboxBtn">Inbox / refresh</button>
+      <button id="sentBtn">Sent</button>
+      <button id="passBtn">Change password</button>
+      <button id="adminBtn" hidden>Manage users</button>
+      <button id="outBtn">Log out</button>
+    </nav>
+    <main id="view"></main>
+  </div>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<script>
+// ===== PASTE YOUR TWO VALUES HERE =====
+const SUPABASE_URL = "https://YOUR-PROJECT.supabase.co";
+const SUPABASE_KEY = "YOUR-PUBLISHABLE-KEY";   // never the secret key
+// ======================================
+const sb = supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
+const $ = id => document.getElementById(id);
+let me;
+
+// Text is always added as text, so messages can't inject code.
+function el(tag, text, props) {
+  const node = Object.assign(document.createElement(tag), props || {});
+  if (text) node.textContent = text;
+  return node;
+}
+function note(text) { $("note").textContent = text || ""; $("note").hidden = !text; }
+function show(title, ...nodes) { note(); $("view").replaceChildren(el("h2", title), ...nodes); }
+function field(label, props, tag = "input") {
+  const wrap = el("label", label), input = el(tag, "", props);
+  wrap.append(input);
+  return [wrap, input];
+}
+function button(text, action, cls = "") {
+  return el("button", text, { type: "button", className: cls, onclick: action });
+}
+
+async function start() {
+  const { data: { session } } = await sb.auth.getSession();
+  me = null;
+  if (session) {
+    const { data, error } = await sb.from("members").select("*").eq("id", session.user.id).maybeSingle();
+    if (error) note(error.message);
+    me = data;
+    if (!me && !error) { await sb.auth.signOut(); note("That account has no mailbox."); }
+  }
+  $("login").hidden = !!me;
+  $("app").hidden = !me;
+  if (!me) return $("view").replaceChildren();
+  $("who").textContent = me.address;
+  $("adminBtn").hidden = !me.is_admin;
+  folder("inbox");
+}
+
+$("loginForm").onsubmit = async e => {
+  e.preventDefault();
+  const f = e.target;
+  const { error } = await sb.auth.signInWithPassword({
+    email: f.address.value.trim().toLowerCase() + ".example.com",
+    password: f.password.value
+  });
+  if (error) return note(error.message);
+  f.reset(); note(); start();
+};
+
+async function folder(name) {
+  const { data, error } = await sb.from("messages").select("*")
+    .eq("folder", name).order("id", { ascending: false });
+  if (error) return note(error.message);
+  const rows = data.map(m => {
+    const row = el("div", "", { className: "row" + (m.unread ? " unread" : ""), tabIndex: 0 });
+    row.append(el("span", name === "sent" ? m.recipient : m.sender), el("span", m.subject),
+      el("span", new Date(m.sent).toLocaleString()));
+    row.onclick = () => read(m);
+    row.onkeydown = e => { if (e.key === "Enter") read(m); };
+    return row;
+  });
+  show(name === "sent" ? "Sent" : "Inbox", ...(rows.length ? rows : [el("p", "Nothing here yet.")]));
+}
+
+async function read(m) {
+  if (m.unread) await sb.from("messages").update({ unread: false }).eq("id", m.id);
+  const parts = [el("p", "From: " + m.sender), el("p", "To: " + m.recipient),
+    el("p", m.body, { className: "body" })];
+  if (m.folder === "inbox") parts.push(button("Reply", () => compose(m.sender, "Re: " + m.subject)));
+  parts.push(button("Delete", async () => {
+    const { error } = await sb.from("messages").delete().eq("id", m.id);
+    error ? note(error.message) : folder(m.folder);
+  }, "danger"));
+  show(m.subject, ...parts);
+}
+
+function compose(to = "", subject = "") {
+  const [a, toIn] = field("To", { value: to, required: true });
+  const [b, subIn] = field("Subject", { value: subject.slice(0, 200), maxLength: 200 });
+  const [c, bodyIn] = field("Message", { rows: 10, maxLength: 20000 }, "textarea");
+  const form = el("form"), send = el("button", "Send");
+  form.append(a, b, c, send);
+  form.onsubmit = async e => {
+    e.preventDefault();
+    send.disabled = true;
+    const { error } = await sb.rpc("send_mail",
+      { to_address: toIn.value, mail_subject: subIn.value, mail_body: bodyIn.value });
+    send.disabled = false;
+    if (error) return note(error.message);
+    await folder("sent");
+    note("Sent!");
+  };
+  show("New email", form);
+}
+
+function changePassword() {
+  const [a, input] = field("New password", { type: "password", minLength: 8, required: true });
+  const form = el("form");
+  form.append(a, el("button", "Save"));
+  form.onsubmit = async e => {
+    e.preventDefault();
+    const { error } = await sb.auth.updateUser({ password: input.value });
+    note(error ? error.message : "Password changed.");
+    if (!error) form.reset();
+  };
+  show("Change password", form);
+}
+
+async function manage(action, address, password) {
+  const { data, error } = await sb.functions.invoke("users", { body: { action, address, password } });
+  let text = data?.message;
+  if (error) text = (await error.context?.json?.().catch(() => null))?.message || error.message;
+  await admin();
+  note(text);
+}
+
+async function admin() {
+  const { data, error } = await sb.from("members").select("*").order("address");
+  if (error) return note(error.message);
+  const [a, address] = field("Address (like 2226jame or 5546info)", { required: true });
+  const [b, password] = field("Password", { type: "password", minLength: 8, required: true });
+  const form = el("form");
+  form.append(a, b, el("button", "Add user"));
+  form.onsubmit = e => { e.preventDefault(); manage("add", address.value, password.value); };
+  const people = data.filter(u => !u.is_admin).map(u => {
+    const box = el("div", "", { className: "user" });
+    const pw = el("input", "", { type: "password", placeholder: "New password" });
+    box.append(el("b", u.address), pw,
+      button("Reset password", () => manage("reset", u.address, pw.value)),
+      button("Remove", () => {
+        if (confirm("Remove " + u.address + " and their mailbox?")) manage("remove", u.address);
+      }, "danger"));
+    return box;
+  });
+  show("Add a user", form, el("h2", "Users"), ...people);
+}
+
+$("newBtn").onclick = () => compose();
+$("inboxBtn").onclick = () => folder("inbox");
+$("sentBtn").onclick = () => folder("sent");
+$("passBtn").onclick = changePassword;
+$("adminBtn").onclick = admin;
+$("outBtn").onclick = async () => { await sb.auth.signOut(); note(); start(); };
+start();
+</script>
+</body>
+</html>
